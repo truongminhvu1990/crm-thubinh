@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { timingSafeEqual } from "node:crypto";
 import { createAdminClient, AdminClientConfigError } from "@/lib/supabase/admin";
 import { formatNiChotDay } from "@/lib/productDimension";
@@ -11,6 +12,10 @@ import { formatNiChotDay } from "@/lib/productDimension";
  * the other end, so auth here is a single shared bearer token instead.
  *
  * The 200 body is a top-level JSON array (no wrapper object).
+ *
+ * COMPLETE OR NOTHING: the database API returns at most "Max rows" (1,000) rows per read and says nothing when it cuts a list. The products are
+ * therefore read in pages (by product_code, which is unique) and the number read is compared with the database's own count. The verified number is
+ * sent as X-Total-Count; if the two still differ after a second read (products added or removed meanwhile) the answer is 503, never a short list.
  *
  * Whitelisted projection only (selected explicitly by name): product_code / product_name / status (the V1 contract) plus four ADDITIVE
  * enrichment fields, always present, null when the CRM has no value:
@@ -38,6 +43,29 @@ type ProductRow = {
   jade_grade: string | null;
   sale_price: number | null;
 };
+
+const COLUMNS = "product_code, product_name, status, dimension_ni_mm, dimension_chot_mm, dimension_day_mm, color, jade_grade, sale_price";
+const PAGE_SIZE = 1000;
+const READ_ATTEMPTS = 2;
+
+/** Every product, or why not. Reads until an EMPTY page, so it does not depend on what "Max rows" is set to. */
+async function readAllProducts(client: SupabaseClient): Promise<{ rows: ProductRow[] } | { error: string; status: number }> {
+  for (let attempt = 1; ; attempt++) {
+    const rows: ProductRow[] = [];
+    for (;;) {
+      const all = client.from("products").select(COLUMNS);
+      const page = rows.length === 0 ? all : all.gt("product_code", rows[rows.length - 1].product_code);
+      const { data, error } = await page.order("product_code", { ascending: true }).limit(PAGE_SIZE).returns<ProductRow[]>();
+      if (error) return { error: "Could not read products", status: 500 };
+      if (!data || data.length === 0) break;
+      rows.push(...data);
+    }
+    const { count, error } = await client.from("products").select("product_code", { count: "exact", head: true });
+    if (error || count === null) return { error: "Could not count products", status: 500 };
+    if (count === rows.length) return { rows };
+    if (attempt >= READ_ATTEMPTS) return { error: "The product list changed while it was read", status: 503 };
+  }
+}
 
 function tokenMatches(presented: string, expected: string): boolean {
   const presentedBuf = Buffer.from(presented);
@@ -69,13 +97,13 @@ export async function GET(request: NextRequest) {
     throw err;
   }
 
-  const { data, error } = await client.from("products").select("product_code, product_name, status, dimension_ni_mm, dimension_chot_mm, dimension_day_mm, color, jade_grade, sale_price").returns<ProductRow[]>();
-  if (error) {
-    return NextResponse.json({ error: "Could not read products" }, { status: 500 });
+  const read = await readAllProducts(client);
+  if ("error" in read) {
+    return NextResponse.json({ error: read.error }, { status: read.status, headers: { "Cache-Control": "no-store" } });
   }
 
   return NextResponse.json(
-    (data ?? []).map((p) => ({
+    read.rows.map((p) => ({
       product_code: p.product_code,
       product_name: p.product_name,
       status: p.status,
@@ -84,6 +112,6 @@ export async function GET(request: NextRequest) {
       jade_grade: p.jade_grade ?? null,
       sale_price: p.sale_price ?? null,
     })),
-    { headers: { "Cache-Control": "no-store" } },
+    { headers: { "Cache-Control": "no-store", "X-Total-Count": String(read.rows.length) } },
   );
 }

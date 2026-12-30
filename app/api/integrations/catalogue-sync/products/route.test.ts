@@ -17,6 +17,11 @@ const PRODUCTS: Record<string, unknown>[] = [
 ];
 
 let selectedColumns = "";
+/** What the database API does to a read: at most this many rows, silently. */
+let maxRows = 1000;
+/** Lets a test change the data or fail a read; called with the number of the read (1, 2, ...). */
+let onRead: (n: number) => { message: string } | void = () => {};
+let reads = 0;
 let GET: typeof import("./route").GET;
 
 before(async () => {
@@ -27,11 +32,24 @@ before(async () => {
         from: (table: string) => {
           assert.equal(table, "products");
           return {
-            select: (columns: string) => {
+            select: (columns: string, options?: { count?: string; head?: boolean }) => {
+              if (options?.head) return Promise.resolve({ data: null, count: PRODUCTS.length, error: null });
               selectedColumns = columns;
-              return {
-                returns: () => Promise.resolve({ data: PRODUCTS, error: null }),
+              let after: string | null = null;
+              let limit = Infinity;
+              const query = {
+                gt: (column: string, value: string) => (assert.equal(column, "product_code"), (after = value), query),
+                order: (column: string) => (assert.equal(column, "product_code"), query),
+                limit: (n: number) => ((limit = n), query),
+                returns: () => {
+                  const error = onRead(++reads);
+                  if (error) return Promise.resolve({ data: null, error });
+                  const code = (p: Record<string, unknown>) => String(p.product_code);
+                  const rows = [...PRODUCTS].sort((a, b) => (code(a) < code(b) ? -1 : 1)).filter((p) => after === null || code(p) > after);
+                  return Promise.resolve({ data: rows.slice(0, Math.min(limit, maxRows)), error: null });
+                },
               };
+              return query;
             },
           };
         },
@@ -47,6 +65,9 @@ const TOKEN = "test-shared-secret-token-value";
 beforeEach(() => {
   process.env.CATALOGUE_SYNC_TOKEN = TOKEN;
   selectedColumns = "";
+  maxRows = 1000;
+  onRead = () => {};
+  reads = 0;
 });
 
 afterEach(() => {
@@ -199,3 +220,50 @@ test("cost_price is never exposed: not as a key, not as a value, and never subst
   assert.equal(onlyCost.sale_price, null, "a missing selling price stays null even when a cost exists");
   assert.ok(!("cost_price" in onlyCost));
 });
+
+// ---------------------------------------------------------------- the list is complete, or it is not sent
+
+const item = (i: number) => ({ product_code: `Q-${String(i).padStart(5, "0")}`, product_name: "Vòng", status: "Available", dimension_ni_mm: null, dimension_chot_mm: null, dimension_day_mm: null, color: null, jade_grade: null, sale_price: null });
+async function withProducts(n: number, run: () => Promise<void>) {
+  const saved = [...PRODUCTS];
+  PRODUCTS.splice(0, PRODUCTS.length, ...Array.from({ length: n }, (_, i) => item(i)));
+  try {
+    await run();
+  } finally {
+    PRODUCTS.splice(0, PRODUCTS.length, ...saved);
+  }
+}
+const get = () => GET(req({ authorization: `Bearer ${TOKEN}` }));
+
+for (const [n, cap] of [[0, 1000], [651, 1000], [1000, 1000], [2500, 1000], [2500, 300]] as const)
+  test(`all ${n} products are sent, each once, when the database returns at most ${cap} rows per read`, () =>
+    withProducts(n, async () => {
+      maxRows = cap;
+      const res = await get();
+      const body = await res.json();
+      assert.deepEqual([res.status, body.length, new Set(body.map((p: { product_code: string }) => p.product_code)).size], [200, n, n]);
+      assert.equal(res.headers.get("x-total-count"), String(n));
+    }));
+
+test("an error on a later page is an error, never the pages read so far", () =>
+  withProducts(2500, async () => {
+    onRead = (n) => (n === 2 ? { message: "boom" } : undefined);
+    const res = await get();
+    assert.equal(res.status, 500);
+    assert.deepEqual(await res.json(), { error: "Could not read products" });
+  }));
+
+test("a product added behind the cursor while reading: read again, and the second list is complete", () =>
+  withProducts(1500, async () => {
+    onRead = (n) => void (n === 2 && PRODUCTS.push({ ...item(0), product_code: "A-first" }));
+    const res = await get();
+    assert.deepEqual([res.status, (await res.json()).length, res.headers.get("x-total-count")], [200, 1501, "1501"]);
+  }));
+
+test("products that keep changing while they are read give 503, not a short list", () =>
+  withProducts(1500, async () => {
+    onRead = (n) => void (n % 3 === 2 && PRODUCTS.push({ ...item(0), product_code: `A-${n}` }));
+    const res = await get();
+    assert.equal(res.status, 503);
+    assert.ok(!Array.isArray(await res.json()));
+  }));
